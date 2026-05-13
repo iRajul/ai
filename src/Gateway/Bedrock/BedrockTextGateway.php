@@ -91,6 +91,7 @@ class BedrockTextGateway implements EmbeddingGateway, TextGateway
 
         while ($step < $maxSteps) {
             $parameters = $this->buildConverseParameters(
+                Lab::tryFrom($provider->driver()) ?? $provider->driver(),
                 $model,
                 $instructions,
                 $conversationMessages,
@@ -112,12 +113,7 @@ class BedrockTextGateway implements EmbeddingGateway, TextGateway
                 throw BedrockException::toAiException($e, $provider->name(), $model);
             }
 
-            $stepUsage = new Usage(
-                promptTokens: $result['usage']['inputTokens'] ?? 0,
-                completionTokens: $result['usage']['outputTokens'] ?? 0,
-                cacheWriteInputTokens: $result['usage']['cacheWriteInputTokens'] ?? 0,
-                cacheReadInputTokens: $result['usage']['cacheReadInputTokens'] ?? 0,
-            );
+            $stepUsage = $this->extractUsage($result);
             $totalUsage = $totalUsage->add($stepUsage);
 
             $output = '';
@@ -227,6 +223,7 @@ class BedrockTextGateway implements EmbeddingGateway, TextGateway
 
         while ($step < $maxSteps) {
             $parameters = $this->buildConverseParameters(
+                Lab::tryFrom($provider->driver()) ?? $provider->driver(),
                 $model,
                 $instructions,
                 $conversationMessages,
@@ -452,12 +449,9 @@ class BedrockTextGateway implements EmbeddingGateway, TextGateway
                 }
 
                 if (isset($event['metadata']['usage'])) {
-                    $totalUsage = $totalUsage->add(new Usage(
-                        promptTokens: $event['metadata']['usage']['inputTokens'] ?? 0,
-                        completionTokens: $event['metadata']['usage']['outputTokens'] ?? 0,
-                        cacheWriteInputTokens: $event['metadata']['usage']['cacheWriteInputTokens'] ?? 0,
-                        cacheReadInputTokens: $event['metadata']['usage']['cacheReadInputTokens'] ?? 0,
-                    ));
+                    $totalUsage = $totalUsage->add($this->extractUsage([
+                        'usage' => $event['metadata']['usage'],
+                    ]));
                 }
             }
 
@@ -634,6 +628,21 @@ class BedrockTextGateway implements EmbeddingGateway, TextGateway
     }
 
     /**
+     * Extract usage data from a Bedrock Converse response.
+     */
+    protected function extractUsage(array $data): Usage
+    {
+        $usage = $data['usage'] ?? [];
+
+        return new Usage(
+            promptTokens: $usage['inputTokens'] ?? 0,
+            completionTokens: $usage['outputTokens'] ?? 0,
+            cacheWriteInputTokens: $usage['cacheWriteInputTokens'] ?? $usage['cacheWriteInputTokensCount'] ?? 0,
+            cacheReadInputTokens: $usage['cacheReadInputTokens'] ?? $usage['cacheReadInputTokensCount'] ?? 0,
+        );
+    }
+
+    /**
      * Build the request parameters for the Bedrock Converse API.
      *
      * @param  array<string, mixed>|null  $schemaTools
@@ -641,6 +650,7 @@ class BedrockTextGateway implements EmbeddingGateway, TextGateway
      * @param  bool  $toolsEmpty  Whether the caller passed any real tools at all.
      */
     protected function buildConverseParameters(
+        Lab|string $provider,
         string $model,
         ?string $instructions,
         array $conversationMessages,
@@ -650,16 +660,18 @@ class BedrockTextGateway implements EmbeddingGateway, TextGateway
         ?TextGenerationOptions $options,
         bool $isFinalStep,
     ): array {
+        $providerOptions = $this->providerOptions($options, $provider);
+
         $parameters = [
             'modelId' => $model,
             'messages' => $conversationMessages,
         ];
 
         if ($instructions) {
-            $parameters['system'] = [['text' => $instructions]];
+            $parameters['system'] = $this->buildSystemContent($instructions, $providerOptions);
         }
 
-        $toolConfig = $this->buildToolConfig($schemaTools, $formattedTools, $toolsEmpty, $isFinalStep);
+        $toolConfig = $this->buildToolConfig($schemaTools, $formattedTools, $toolsEmpty, $isFinalStep, $providerOptions);
 
         if ($toolConfig !== null) {
             $parameters['toolConfig'] = $toolConfig;
@@ -671,13 +683,57 @@ class BedrockTextGateway implements EmbeddingGateway, TextGateway
             $parameters['inferenceConfig'] = $inferenceConfig;
         }
 
-        $providerOptions = $options?->providerOptions(Lab::Bedrock);
-
-        if (! empty($providerOptions)) {
-            $parameters = array_merge($parameters, $providerOptions);
-        }
+        $parameters = array_merge($parameters, $this->providerRequestFields($providerOptions));
 
         return $parameters;
+    }
+
+    /**
+     * Resolve provider-specific Bedrock options.
+     *
+     * @return array<string, mixed>
+     */
+    protected function providerOptions(?TextGenerationOptions $options, Lab|string $provider): array
+    {
+        if ($options === null) {
+            return [];
+        }
+
+        return $options->providerOptions($provider) ?? [];
+    }
+
+    /**
+     * Build Bedrock's system content block list.
+     */
+    protected function buildSystemContent(string $instructions, array $providerOptions): array
+    {
+        $system = [['text' => $instructions]];
+        $cachePoint = $this->cachePointFor($providerOptions, 'system');
+
+        if ($cachePoint !== null) {
+            $system[] = $cachePoint;
+        }
+
+        return $system;
+    }
+
+    /**
+     * Build top-level Bedrock Converse request fields from provider options.
+     *
+     * @return array<string, mixed>
+     */
+    protected function providerRequestFields(array $providerOptions): array
+    {
+        return Arr::whereNotNull(Arr::only($providerOptions, [
+            'additionalModelRequestFields',
+            'additionalModelResponseFieldPaths',
+            'guardrailConfig',
+            'outputConfig',
+            'performanceConfig',
+            'promptVariables',
+            'requestMetadata',
+            'serviceTier',
+        ]));
     }
 
     /**
@@ -772,22 +828,92 @@ class BedrockTextGateway implements EmbeddingGateway, TextGateway
      * When a schema is present, toolChoice is only forced to the synthetic tool on the
      * final step so real tools can be invoked on earlier iterations.
      */
-    protected function buildToolConfig(?array $schemaTools, ?array $formattedTools, bool $toolsEmpty, bool $isFinalStep): ?array
+    protected function buildToolConfig(?array $schemaTools, ?array $formattedTools, bool $toolsEmpty, bool $isFinalStep, array $providerOptions = []): ?array
     {
         if ($schemaTools !== null) {
-            return [
+            $config = [
                 'tools' => $schemaTools,
                 'toolChoice' => ($isFinalStep || $toolsEmpty)
                     ? ['tool' => ['name' => self::STRUCTURED_OUTPUT_TOOL]]
                     : ['auto' => []],
             ];
+
+            return $this->withToolCachePoint($config, $providerOptions);
         }
 
         if ($formattedTools !== null) {
-            return ['tools' => $formattedTools];
+            return $this->withToolCachePoint(['tools' => $formattedTools], $providerOptions);
         }
 
         return null;
+    }
+
+    /**
+     * Append a cache checkpoint to the tool list when requested.
+     *
+     * @param  array{tools: array<int, mixed>, toolChoice?: array<string, mixed>}  $config
+     * @return array{tools: array<int, mixed>, toolChoice?: array<string, mixed>}
+     */
+    protected function withToolCachePoint(array $config, array $providerOptions): array
+    {
+        $cachePoint = $this->cachePointFor($providerOptions, 'tools');
+
+        if ($cachePoint !== null) {
+            $config['tools'][] = $cachePoint;
+        }
+
+        return $config;
+    }
+
+    /**
+     * Resolve a cache checkpoint for the requested Converse section.
+     */
+    protected function cachePointFor(array $providerOptions, string $section): ?array
+    {
+        $promptCache = $providerOptions['cachePoint'] ?? null;
+
+        $cachePoint = is_array($promptCache) && array_key_exists($section, $promptCache)
+            ? $promptCache[$section]
+            : null;
+
+        if ($cachePoint === null && $section === 'system' && array_key_exists('cacheType', $providerOptions)) {
+            $cachePoint = ['type' => $providerOptions['cacheType']];
+        }
+
+        return $this->normalizeCachePoint($cachePoint);
+    }
+
+    /**
+     * Normalize provider cache options into Bedrock's cachePoint content block.
+     */
+    protected function normalizeCachePoint(mixed $cachePoint): ?array
+    {
+        if (is_array($cachePoint) && array_key_exists('cachePoint', $cachePoint)) {
+            $cachePoint = $cachePoint['cachePoint'];
+        }
+
+        if ($cachePoint === null || $cachePoint === false) {
+            return null;
+        }
+
+        if ($cachePoint === true) {
+            return ['cachePoint' => ['type' => 'default']];
+        }
+
+        if (is_string($cachePoint)) {
+            return ['cachePoint' => ['type' => $cachePoint]];
+        }
+
+        if (! is_array($cachePoint)) {
+            return null;
+        }
+
+        return [
+            'cachePoint' => Arr::whereNotNull([
+                'type' => $cachePoint['type'] ?? 'default',
+                'ttl' => $cachePoint['ttl'] ?? null,
+            ]),
+        ];
     }
 
     /**

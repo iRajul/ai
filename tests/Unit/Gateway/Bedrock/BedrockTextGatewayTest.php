@@ -3,7 +3,10 @@
 use Illuminate\Contracts\JsonSchema\JsonSchema;
 use Illuminate\Http\Testing\File as TestingFile;
 use Illuminate\Support\Collection;
+use Laravel\Ai\Contracts\Agent;
+use Laravel\Ai\Contracts\HasProviderOptions;
 use Laravel\Ai\Contracts\Tool;
+use Laravel\Ai\Enums\Lab;
 use Laravel\Ai\Files\Base64Document;
 use Laravel\Ai\Files\Base64Image;
 use Laravel\Ai\Files\Document;
@@ -17,8 +20,10 @@ use Laravel\Ai\Messages\AssistantMessage;
 use Laravel\Ai\Messages\Message;
 use Laravel\Ai\Messages\ToolResultMessage;
 use Laravel\Ai\Messages\UserMessage;
+use Laravel\Ai\Promptable;
 use Laravel\Ai\Responses\Data\ToolCall;
 use Laravel\Ai\Responses\Data\ToolResult;
+use Laravel\Ai\Responses\Data\Usage;
 use Laravel\Ai\Tools\Request;
 use Tests\Fixtures\Agents\ProviderOptionsAgent;
 use Tests\Fixtures\Tools\NamedTool;
@@ -47,14 +52,19 @@ function textGateway(): object
             return $this->buildSchemaTools($schema, $tools);
         }
 
-        public function callBuildToolConfig(?array $schemaTools, ?array $formattedTools, bool $toolsEmpty, bool $isFinalStep): ?array
+        public function callBuildToolConfig(?array $schemaTools, ?array $formattedTools, bool $toolsEmpty, bool $isFinalStep, array $providerOptions = []): ?array
         {
-            return $this->buildToolConfig($schemaTools, $formattedTools, $toolsEmpty, $isFinalStep);
+            return $this->buildToolConfig($schemaTools, $formattedTools, $toolsEmpty, $isFinalStep, $providerOptions);
         }
 
         public function callBuildInferenceConfig(?TextGenerationOptions $options): array
         {
             return $this->buildInferenceConfig($options);
+        }
+
+        public function callBuildSystemContent(string $instructions, array $providerOptions): array
+        {
+            return $this->buildSystemContent($instructions, $providerOptions);
         }
 
         public function callBuildAssistantConversationMessage(string $text, array $toolCalls): array
@@ -68,6 +78,7 @@ function textGateway(): object
         }
 
         public function callBuildConverseParameters(
+            Lab|string $provider,
             string $model,
             ?string $instructions,
             array $conversationMessages,
@@ -78,6 +89,7 @@ function textGateway(): object
             bool $isFinalStep,
         ): array {
             return $this->buildConverseParameters(
+                $provider,
                 $model,
                 $instructions,
                 $conversationMessages,
@@ -92,6 +104,11 @@ function textGateway(): object
         public function callResolveMaxSteps(array $tools, ?TextGenerationOptions $options): int
         {
             return $this->resolveMaxSteps($tools, $options);
+        }
+
+        public function callExtractUsage(array $data): Usage
+        {
+            return $this->extractUsage($data);
         }
 
         public function callGetDocumentFormat(Document $document): string
@@ -126,6 +143,39 @@ class BedrockSampleTool implements Tool
     public function schema(JsonSchema $schema): array
     {
         return [];
+    }
+}
+
+class BedrockPromptCacheAgent implements Agent, HasProviderOptions
+{
+    use Promptable;
+
+    public function instructions(): string
+    {
+        return 'Cache stable instructions.';
+    }
+
+    public function providerOptions(Lab|string $provider): array
+    {
+        return match ($provider) {
+            Lab::Bedrock, 'bedrock' => [
+                'cachePoint' => [
+                    'system' => [
+                        'type' => 'default',
+                        'ttl' => '1h',
+                    ],
+                    'tools' => true,
+                ],
+                'additionalModelResponseFieldPaths' => ['/stop_sequence'],
+                'requestMetadata' => [
+                    'feature' => 'candidate-architect',
+                ],
+                'serviceTier' => [
+                    'type' => 'priority',
+                ],
+            ],
+            default => [],
+        };
     }
 }
 
@@ -446,6 +496,22 @@ test('build inference config includes temperature of zero', function () {
     ]);
 });
 
+test('build system content appends prompt cache point when requested', function () {
+    $system = textGateway()->callBuildSystemContent('stable instructions', [
+        'cachePoint' => [
+            'system' => [
+                'type' => 'default',
+                'ttl' => '1h',
+            ],
+        ],
+    ]);
+
+    expect($system)->toEqual([
+        ['text' => 'stable instructions'],
+        ['cachePoint' => ['type' => 'default', 'ttl' => '1h']],
+    ]);
+});
+
 test('build assistant conversation message omits text block when empty', function () {
     $message = textGateway()->callBuildAssistantConversationMessage('', [
         new ToolCall('t-1', 'X', []),
@@ -500,6 +566,7 @@ test('resolve max steps falls back to tool count times one and a half', function
 
 test('build converse parameters attaches system instructions', function () {
     $params = textGateway()->callBuildConverseParameters(
+        Lab::Bedrock,
         'claude-sonnet',
         'you are helpful',
         [['role' => 'user', 'content' => [['text' => 'hi']]]],
@@ -522,6 +589,7 @@ test('build converse parameters includes tool config and inference config when p
     $options = new TextGenerationOptions(maxTokens: 100);
 
     $params = textGateway()->callBuildConverseParameters(
+        Lab::Bedrock,
         'claude-sonnet',
         null,
         [],
@@ -537,10 +605,11 @@ test('build converse parameters includes tool config and inference config when p
         ->and($params['inferenceConfig'])->toEqual(['maxTokens' => 100]);
 });
 
-test('build converse parameters flat-merges agent provider options for bedrock', function () {
+test('build converse parameters flat-merges supported agent provider options for bedrock', function () {
     $options = TextGenerationOptions::forAgent(new ProviderOptionsAgent);
 
     $params = textGateway()->callBuildConverseParameters(
+        Lab::Bedrock,
         'claude-sonnet',
         null,
         [['role' => 'user', 'content' => [['text' => 'hi']]]],
@@ -566,6 +635,7 @@ test('build converse parameters flat-merges agent provider options for bedrock',
 
 test('build converse parameters omits provider options when agent has none', function () {
     $params = textGateway()->callBuildConverseParameters(
+        Lab::Bedrock,
         'claude-sonnet',
         null,
         [['role' => 'user', 'content' => [['text' => 'hi']]]],
@@ -578,4 +648,67 @@ test('build converse parameters omits provider options when agent has none', fun
 
     expect($params)->not->toHaveKey('additionalModelRequestFields')
         ->and($params)->not->toHaveKey('guardrailConfig');
+});
+
+test('build converse parameters includes bedrock prompt cache and provider options', function () {
+    $formattedTools = [['toolSpec' => ['name' => 'X']]];
+    $options = new TextGenerationOptions(agent: new BedrockPromptCacheAgent);
+
+    $params = textGateway()->callBuildConverseParameters(
+        Lab::Bedrock,
+        'claude-sonnet',
+        'stable instructions',
+        [['role' => 'user', 'content' => [['text' => 'hi']]]],
+        null,
+        $formattedTools,
+        false,
+        $options,
+        false,
+    );
+
+    expect($params['system'])->toEqual([
+        ['text' => 'stable instructions'],
+        ['cachePoint' => ['type' => 'default', 'ttl' => '1h']],
+    ])
+        ->and($params['toolConfig']['tools'])->toEqual([
+            ['toolSpec' => ['name' => 'X']],
+            ['cachePoint' => ['type' => 'default']],
+        ])
+        ->and($params['additionalModelResponseFieldPaths'])->toEqual(['/stop_sequence'])
+        ->and($params['requestMetadata'])->toEqual([
+            'feature' => 'candidate-architect',
+        ])
+        ->and($params['serviceTier'])->toEqual([
+            'type' => 'priority',
+        ]);
+});
+
+test('extract usage maps bedrock cache token fields', function () {
+    $usage = textGateway()->callExtractUsage([
+        'usage' => [
+            'inputTokens' => 100,
+            'outputTokens' => 25,
+            'cacheWriteInputTokens' => 40,
+            'cacheReadInputTokens' => 60,
+        ],
+    ]);
+
+    expect($usage->promptTokens)->toBe(100)
+        ->and($usage->completionTokens)->toBe(25)
+        ->and($usage->cacheWriteInputTokens)->toBe(40)
+        ->and($usage->cacheReadInputTokens)->toBe(60);
+});
+
+test('extract usage maps documented bedrock cache token count fields', function () {
+    $usage = textGateway()->callExtractUsage([
+        'usage' => [
+            'inputTokens' => 100,
+            'outputTokens' => 25,
+            'cacheWriteInputTokensCount' => 40,
+            'cacheReadInputTokensCount' => 60,
+        ],
+    ]);
+
+    expect($usage->cacheWriteInputTokens)->toBe(40)
+        ->and($usage->cacheReadInputTokens)->toBe(60);
 });
