@@ -5,6 +5,7 @@ namespace Tests\Feature\Providers\Bedrock;
 use Aws\BedrockRuntime\BedrockRuntimeClient;
 use Aws\MockHandler;
 use Aws\Result;
+use GuzzleHttp\Psr7\Utils;
 use Laravel\Ai\Gateway\Bedrock\BedrockTextGateway;
 use Laravel\Ai\Providers\BedrockProvider;
 use Laravel\Ai\Providers\Provider;
@@ -14,6 +15,18 @@ trait BedrockHelpers
     protected function fakeBedrockConverse(array $result): BedrockRuntimeClient
     {
         return $this->bedrockClient(new MockHandler([new Result($result)]));
+    }
+
+    protected function fakeBedrockInvoke(array $body): BedrockRuntimeClient
+    {
+        return $this->bedrockClient($this->bedrockInvokeMock($body));
+    }
+
+    protected function bedrockInvokeMock(array|string $body): MockHandler
+    {
+        return new MockHandler([new Result([
+            'body' => Utils::streamFor(is_string($body) ? $body : json_encode($body)),
+        ])]);
     }
 
     protected function fakeBedrockStream(array $events): BedrockRuntimeClient
@@ -26,7 +39,7 @@ trait BedrockHelpers
     protected function fakeBedrockStreamSequence(array $eventLists): BedrockRuntimeClient
     {
         return $this->bedrockClient(new MockHandler(array_map(
-            fn (array $events) => new Result(['stream' => $events]),
+            fn (array $events): Result => new Result(['stream' => $events]),
             $eventLists,
         )));
     }
@@ -34,7 +47,7 @@ trait BedrockHelpers
     protected function fakeBedrockConverseSequence(array $results): BedrockRuntimeClient
     {
         return $this->bedrockClient(new MockHandler(array_map(
-            fn (array $result) => new Result($result),
+            fn (array $result): Result => new Result($result),
             $results,
         )));
     }
@@ -82,7 +95,7 @@ trait BedrockHelpers
     {
         $payload = ['contentBlockIndex' => $index];
 
-        if ($start) {
+        if ($start !== []) {
             $payload['start'] = $start;
         }
 

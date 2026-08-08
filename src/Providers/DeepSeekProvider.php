@@ -3,7 +3,7 @@
 namespace Laravel\Ai\Providers;
 
 use Illuminate\Contracts\Events\Dispatcher;
-use Laravel\Ai\Contracts\Gateway\TextGateway;
+use Laravel\Ai\Contracts\Gateway\StepTextGateway;
 use Laravel\Ai\Contracts\Providers\TextProvider;
 use Laravel\Ai\Gateway\DeepSeek\DeepSeekGateway;
 
@@ -21,7 +21,7 @@ class DeepSeekProvider extends Provider implements TextProvider
     /**
      * Get the provider's text gateway.
      */
-    public function textGateway(): TextGateway
+    public function textGateway(): StepTextGateway
     {
         return $this->textGateway ??= new DeepSeekGateway($this->events);
     }
@@ -31,7 +31,7 @@ class DeepSeekProvider extends Provider implements TextProvider
      */
     public function defaultTextModel(): string
     {
-        return $this->config['models']['text']['default'] ?? 'deepseek-chat';
+        return $this->config['models']['text']['default'] ?? 'deepseek-v4-flash';
     }
 
     /**
@@ -39,7 +39,7 @@ class DeepSeekProvider extends Provider implements TextProvider
      */
     public function cheapestTextModel(): string
     {
-        return $this->config['models']['text']['cheapest'] ?? 'deepseek-chat';
+        return $this->config['models']['text']['cheapest'] ?? 'deepseek-v4-flash';
     }
 
     /**
